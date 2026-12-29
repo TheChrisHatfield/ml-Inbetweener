@@ -35,6 +35,17 @@ from core.motion_style import (
     normalize_style_features,
     resolve_skeleton_groups,
 )
+from dataset.retarget_accad import (
+    classify_accad_clip,
+    is_accad_skeleton,
+    retarget_accad_to_100style,
+)
+from dataset.retarget_cmu import (
+    classify_cmu_clip,
+    is_cmu_skeleton,
+    load_cmu_descriptions,
+    retarget_cmu_to_100style,
+)
 from dataset.retarget_lafan import (
     is_lafan_locomotion_file,
     is_lafan_skeleton,
@@ -43,12 +54,6 @@ from dataset.retarget_lafan import (
 from dataset.retarget_sfu import (
     is_sfu_skeleton,
     retarget_sfu_to_100style,
-)
-from dataset.retarget_cmu import (
-    classify_cmu_clip,
-    is_cmu_skeleton,
-    load_cmu_descriptions,
-    retarget_cmu_to_100style,
 )
 
 DEFAULT_STYLES = [
@@ -175,14 +180,7 @@ def _window_has_elevated_terrain(
     min_static_frames: int = 6,
     max_airborne_frames: int = 25,
 ) -> bool:
-    """Detects elevated terrain (stairs, boxes, benches) without rejecting low floor poses or flat-ground jumps.
-
-    Returns True if:
-      - The entire body is elevated (> elev_thresh_m) while a foot is stationary (< static_speed_mps)
-        for at least min_static_frames (standing/stepping on a box, bench, or stairs), OR
-      - The entire body stays elevated (> elev_thresh_m) for >= max_airborne_frames consecutively
-        (> 0.83s at 30fps, longer than a flat-ground human jump — catches running across benches/platforms).
-    """
+    """Detects elevated terrain (stairs, boxes, benches) without rejecting low floor poses or flat-ground jumps."""
     min_body_y = win_wp[:, :, 1].min(axis=-1)
     elevated = min_body_y > elev_thresh_m
     if not np.any(elevated):
@@ -211,6 +209,66 @@ def _window_has_elevated_terrain(
     return static_elevated_frames >= min_static_frames
 
 
+def _window_has_mocap_glitch(
+    win_wp: np.ndarray,
+    win_local_rots: np.ndarray,
+    max_root_step_m: float = 0.35,
+    max_joint_step_m: float = 0.45,
+    max_joint_rot_deg: float = 120.0,
+) -> bool:
+    """Rejects optical mocap windows containing single-frame marker pops, teleports, or solver flips."""
+    if len(win_wp) < 2:
+        return False
+    # 1. Root teleport check (> 0.35 m/frame at 30fps = 10.5 m/s).
+    root_step = np.linalg.norm(win_wp[1:, 0] - win_wp[:-1, 0], axis=-1)
+    if float(root_step.max()) > max_root_step_m:
+        return True
+    # 2. Any joint world-position pop (> 0.45 m/frame at 30fps = 13.5 m/s).
+    joint_step = np.linalg.norm(win_wp[1:] - win_wp[:-1], axis=-1)
+    if float(joint_step.max()) > max_joint_step_m:
+        return True
+    # 3. Single-frame local joint rotation snap (> max_joint_rot_deg in 1/30s).
+    # trace(R_t^T @ R_{t+1}) = 1 + 2 cos(theta)
+    rel_trace = np.einsum("fjik,fjik->fj", win_local_rots[:-1], win_local_rots[1:])
+    min_cos = float(np.cos(np.deg2rad(max_joint_rot_deg)))
+    min_trace = 1.0 + 2.0 * min_cos
+    if float(rel_trace.min()) < min_trace:
+        return True
+    return False
+
+
+def compute_movement_balanced_mean_std(
+    train_motions: torch.Tensor,
+    train_movement_ids: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Computes feature mean & std weighted equally across movement categories.
+
+    Prevents abundant upright locomotion buckets from collapsing vertical/travel std
+    and turning floor poses or fast sprints into extreme z-score outliers.
+    """
+    uniq_m, cnt_m = torch.unique(train_movement_ids, return_counts=True)
+    if len(uniq_m) <= 1:
+        return train_motions.mean(dim=(0, 1)), train_motions.std(dim=(0, 1))
+
+    w_per_mov = torch.zeros(int(uniq_m.max().item()) + 1, dtype=torch.float64)
+    for m_id, cnt in zip(uniq_m.tolist(), cnt_m.tolist()):
+        w_per_mov[m_id] = 1.0 / (len(uniq_m) * max(cnt, 1))
+    win_w = w_per_mov[train_movement_ids.cpu()]  # (M_train,), sums to 1.0
+
+    # Chunked float64 accumulation to keep peak RAM tiny on large datasets.
+    feat_dim = train_motions.shape[-1]
+    sum_x = torch.zeros(feat_dim, dtype=torch.float64)
+    sum_x2 = torch.zeros(feat_dim, dtype=torch.float64)
+    for i in range(0, len(train_motions), 4096):
+        chunk = train_motions[i : i + 4096].to(dtype=torch.float64)
+        cw = win_w[i : i + 4096].unsqueeze(1)  # (B, 1)
+        sum_x += (cw * chunk.mean(dim=1)).sum(dim=0)
+        sum_x2 += (cw * (chunk * chunk).mean(dim=1)).sum(dim=0)
+    mean = sum_x
+    var = (sum_x2 - mean * mean).clamp(min=1e-8)
+    return mean.float(), torch.sqrt(var).float()
+
+
 def run_fk_and_roundtrip_check(bvh: BVHData, scale_to_m: float, debug_out: Path) -> None:
     """Phase 1 Verification: checks 6D->Mat->FK accuracy and BVH export round-trip."""
     sample_root_pos_m = torch.from_numpy(bvh.root_pos[:60] * scale_to_m)
@@ -218,7 +276,6 @@ def run_fk_and_roundtrip_check(bvh: BVHData, scale_to_m: float, debug_out: Path)
     offsets_m = torch.from_numpy(bvh.offsets * scale_to_m)
     parents = bvh.parents.tolist()
 
-    # 1. Exact FK vs 6D round-trip FK
     world_pos_ref, _ = forward_kinematics(sample_root_pos_m, sample_local_rots, parents, offsets_m)
     local_rots_roundtrip = rot6d_to_mat(mat_to_rot6d(sample_local_rots))
     world_pos_roundtrip, _ = forward_kinematics(sample_root_pos_m, local_rots_roundtrip, parents, offsets_m)
@@ -228,7 +285,6 @@ def run_fk_and_roundtrip_check(bvh: BVHData, scale_to_m: float, debug_out: Path)
     print(f"[Phase 1 Check] 6D->Mat->FK max position error: {max_err_mm:.4f} mm")
     assert max_err_mm < 0.1, f"FK round-trip error too high: {max_err_mm} mm"
 
-    # 2. Export a round-trip BVH and re-read it to verify Euler conversion
     write_bvh(
         debug_out,
         bvh.header_text,
@@ -251,16 +307,32 @@ def run_fk_and_roundtrip_check(bvh: BVHData, scale_to_m: float, debug_out: Path)
 
 
 def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--data_dir", type=Path, required=True, help="Root folder containing 100STYLE BVHs & Frame_Cuts.csv")
-    parser.add_argument("--out_pt", type=Path, default=Path("data/100style_poc.pt"))
+    parser = argparse.ArgumentParser(
+        description="Preprocess and retarget multi-source locomotion BVH datasets (100STYLE, CMU, ACCAD, LAFAN1, SFU) into a unified training .pt."
+    )
     parser.add_argument(
+        "--data_dir",
+        type=Path,
+        required=True,
+        help="Root folder containing 100STYLE BVHs & Frame_Cuts.csv (and optional CMU/, ACCAD/, LAFAN1/, SFU/ subfolders)",
+    )
+    parser.add_argument("--out_pt", type=Path, default=Path("data/locomotion_dataset.pt"))
+    parser.add_argument(
+        "--100styles",
         "--styles",
+        dest="styles_100style",
         nargs="+",
         default=DEFAULT_STYLES,
-        help="Styles to include (e.g., Neutral Angry, FAST_FORWARD for curated 32-style locomotion subset, or ALL)",
+        help="100STYLE styles to include: ALL, FAST_FORWARD, NONE, or specific style names (default: 11 core styles)",
     )
-    parser.add_argument("--movements", nargs="+", default=None, help="Optional movement filter (e.g., FW SW TR1)")
+    parser.add_argument(
+        "--100style_movements",
+        "--movements",
+        dest="movements_100style",
+        nargs="+",
+        default=None,
+        help="Optional 100STYLE movement filter (e.g., FW SW TR1)",
+    )
     parser.add_argument(
         "--lafan_dir",
         type=Path,
@@ -297,63 +369,78 @@ def main():
         default="clean",
         help="Which CMU clips to include: clean (flat-ground), acrobatic (floor/jump/action only), all, or none (default: clean)",
     )
+    parser.add_argument(
+        "--accad_dir",
+        type=Path,
+        default=None,
+        help="Optional ACCAD BVH folder (auto-detects <data_dir>/ACCAD if present)",
+    )
+    parser.add_argument(
+        "--accad_mode",
+        choices=["all", "none"],
+        default="all",
+        help="Whether to include ACCAD Open Motion Project BVH clips when ACCAD folder is present (default: all)",
+    )
     parser.add_argument("--window", type=int, default=120, help="Max window length at 30 fps (120 = 4s)")
     parser.add_argument("--stride", type=int, default=30, help="Sliding window stride at 30 fps")
     parser.add_argument(
         "--rare_stride",
         type=int,
         default=10,
-        help="Denser sliding window stride at 30 fps for rare floor/getup and SFU clips (default: 10)",
+        help="Denser sliding window stride at 30 fps for rare floor/jump/SFU clips (default: 10)",
     )
     parser.add_argument(
-        "--no_mirror_rare",
+        "--mirror_rare",
         action="store_true",
-        help="Disable Left/Right X-mirroring of LAFAN floor/action and SFU training windows",
+        help="Also store offline Left/Right X-mirrored rare windows in .pt (off by default since train.py mirrors on-the-fly)",
+    )
+    parser.add_argument(
+        "--no_glitch_filter",
+        action="store_true",
+        help="Disable mocap marker-pop / teleport glitch filtering on CMU/ACCAD/SFU windows",
     )
     parser.add_argument("--scale_to_m", type=float, default=0.01, help="0.01 for cm->m (100STYLE default)")
     args = parser.parse_args()
 
     cuts = load_frame_cuts(args.data_dir / "Frame_Cuts.csv")
-    include_all_styles = any(style.lower() in ("all", "*") for style in args.styles)
+    skip_100style = len(args.styles_100style) == 1 and args.styles_100style[0].lower() == "none"
+    include_all_styles = (not skip_100style) and any(s.lower() in ("all", "*") for s in args.styles_100style)
     expanded_styles: List[str] = []
-    for style in args.styles:
-        if style.lower() in ("fast_forward", "fast"):
-            expanded_styles.extend(FAST_FORWARD_STYLES)
-        else:
-            expanded_styles.append(style)
+    if not skip_100style:
+        for style in args.styles_100style:
+            if style.lower() in ("fast_forward", "fast"):
+                expanded_styles.extend(FAST_FORWARD_STYLES)
+            else:
+                expanded_styles.append(style)
     style_lookup = {style.lower(): style for style in expanded_styles}
-    movement_filter = {mov.upper() for mov in args.movements} if args.movements else None
+    movement_filter = {mov.upper() for mov in args.movements_100style} if args.movements_100style else None
 
-    # Resolve optional LAFAN1 and SFU directories (default: <data_dir>/LAFAN1 and <data_dir>/SFU if present).
-    lafan_dir: Optional[Path] = None
-    if args.lafan_mode != "none":
-        cand_lafan = args.lafan_dir if args.lafan_dir is not None else (args.data_dir / "LAFAN1")
-        if cand_lafan.exists() and cand_lafan.is_dir():
-            lafan_dir = cand_lafan.resolve()
+    def _resolve_opt_dir(mode: str, explicit_dir: Optional[Path], default_name: str) -> Optional[Path]:
+        if mode == "none":
+            return None
+        cand = explicit_dir if explicit_dir is not None else (args.data_dir / default_name)
+        return cand.resolve() if (cand.exists() and cand.is_dir()) else None
 
-    sfu_dir: Optional[Path] = None
-    if args.sfu_mode != "none":
-        cand_sfu = args.sfu_dir if args.sfu_dir is not None else (args.data_dir / "SFU")
-        if cand_sfu.exists() and cand_sfu.is_dir():
-            sfu_dir = cand_sfu.resolve()
-
-    cmu_dir: Optional[Path] = None
-    if args.cmu_mode != "none":
-        cand_cmu = args.cmu_dir if args.cmu_dir is not None else (args.data_dir / "CMU")
-        if cand_cmu.exists() and cand_cmu.is_dir():
-            cmu_dir = cand_cmu.resolve()
+    lafan_dir = _resolve_opt_dir(args.lafan_mode, args.lafan_dir, "LAFAN1")
+    sfu_dir = _resolve_opt_dir(args.sfu_mode, args.sfu_dir, "SFU")
+    cmu_dir = _resolve_opt_dir(args.cmu_mode, args.cmu_dir, "CMU")
+    accad_dir = _resolve_opt_dir(args.accad_mode, args.accad_dir, "ACCAD")
 
     bvh_files = sorted(args.data_dir.rglob("*.bvh"))
     assert bvh_files, f"No .bvh files found under {args.data_dir}"
 
     selected_files: List[Tuple[Path, str, str, str]] = []  # (path, style_name, movement, source_kind)
     available_styles = set()
+    ref_100style_bvh_path: Optional[Path] = None
     for bvh_path in bvh_files:
-        # Exclude LAFAN1, SFU & CMU folders from 100STYLE discovery (handled separately with exact retargeting).
-        if any(part.lower() in ("lafan1", "sfu", "cmu") for part in bvh_path.parts):
+        if any(part.lower() in ("lafan1", "sfu", "cmu", "accad") for part in bvh_path.parts):
             continue
         stem_parts = bvh_path.stem.rsplit("_", 1)
         if len(stem_parts) != 2:
+            continue
+        if ref_100style_bvh_path is None:
+            ref_100style_bvh_path = bvh_path
+        if skip_100style:
             continue
         style_raw, movement = stem_parts[0], stem_parts[1].upper()
         available_styles.add(style_raw)
@@ -362,14 +449,10 @@ def main():
                 resolved_style = style_raw if include_all_styles else style_lookup[style_raw.lower()]
                 selected_files.append((bvh_path, resolved_style, movement, "100style"))
 
-    if not selected_files:
-        raise RuntimeError(f"No matching 100STYLE BVHs for styles={args.styles}, movements={args.movements}. Found styles sample: {sorted(available_styles)[:15]}")
-
     num_100style = len(selected_files)
     num_lafan = 0
     if lafan_dir is not None:
-        lafan_files = sorted(lafan_dir.rglob("*.bvh"))
-        for lf_path in lafan_files:
+        for lf_path in sorted(lafan_dir.rglob("*.bvh")):
             if args.lafan_mode == "locomotion" and not is_lafan_locomotion_file(lf_path):
                 continue
             stem_low = lf_path.stem.lower()
@@ -385,8 +468,7 @@ def main():
 
     num_sfu = 0
     if sfu_dir is not None:
-        sfu_files = sorted(sfu_dir.rglob("*.bvh"))
-        for sfu_path in sfu_files:
+        for sfu_path in sorted(sfu_dir.rglob("*.bvh")):
             style_label, mov_label = _classify_sfu_clip(sfu_path.stem)
             selected_files.append((sfu_path, style_label, mov_label, "sfu"))
             num_sfu += 1
@@ -394,8 +476,7 @@ def main():
     num_cmu = 0
     if cmu_dir is not None:
         cmu_descs = load_cmu_descriptions(cmu_dir)
-        cmu_files = sorted(cmu_dir.rglob("*.bvh"))
-        for cmu_path in cmu_files:
+        for cmu_path in sorted(cmu_dir.rglob("*.bvh")):
             style_label, mov_label, is_excl = classify_cmu_clip(cmu_path.stem, cmu_descs.get(cmu_path.stem, ""))
             if args.cmu_mode in ("clean", "acrobatic") and is_excl:
                 continue
@@ -404,13 +485,27 @@ def main():
             selected_files.append((cmu_path, style_label, mov_label, "cmu"))
             num_cmu += 1
 
+    num_accad = 0
+    if accad_dir is not None:
+        for accad_path in sorted(accad_dir.rglob("*.bvh")):
+            style_label, mov_label = classify_accad_clip(accad_path.stem)
+            selected_files.append((accad_path, style_label, mov_label, "accad"))
+            num_accad += 1
+
+    if not selected_files:
+        raise RuntimeError(
+            f"No matching BVHs found. 100styles={args.styles_100style}, found sample: {sorted(available_styles)[:15]}"
+        )
+
     print(
         f"[Discovery] Matched {num_100style} 100STYLE + {num_lafan} LAFAN1 ({args.lafan_mode}) "
-        f"+ {num_sfu} SFU ({args.sfu_mode}) + {num_cmu} CMU ({args.cmu_mode}) = {len(selected_files)} BVH files across "
+        f"+ {num_sfu} SFU ({args.sfu_mode}) + {num_cmu} CMU ({args.cmu_mode}) "
+        f"+ {num_accad} ACCAD ({args.accad_mode}) = {len(selected_files)} BVH files across "
         f"{len({s for _, s, _, _ in selected_files})} styles."
     )
 
-    ref_bvh = read_bvh(selected_files[0][0])
+    ref_bvh_path = ref_100style_bvh_path if ref_100style_bvh_path is not None else selected_files[0][0]
+    ref_bvh = read_bvh(ref_bvh_path)
     run_fk_and_roundtrip_check(ref_bvh, args.scale_to_m, args.out_pt.parent / "phase1_roundtrip_check.bvh")
 
     parents = ref_bvh.parents.tolist()
@@ -435,25 +530,27 @@ def main():
     movement_ids: List[int] = []
     val_mask: List[bool] = []  # Hold out last 10% of each clip (non-overlapping) for validation
     terrain_skipped_windows = 0
+    glitch_skipped_windows = 0
 
     for path, style_name, movement, source_kind in tqdm(selected_files, desc="Preprocessing BVHs"):
         bvh = read_bvh(path)
         if source_kind == "lafan" or is_lafan_skeleton(bvh.joint_names):
-            # LAFAN1 is already 30 fps; retarget 22-joint +X-bone rig -> 100STYLE 23-joint T-pose rig.
             root_pos_m, local_rots = retarget_lafan_to_100style(
                 bvh, ref_bvh, scale_to_m=args.scale_to_m, trim_tpose=True
             )
-            if bvh.frame_time < 0.022:  # Safety check if a 60fps LAFAN variant is ever supplied.
+            if bvh.frame_time < 0.022:
                 root_pos_m = root_pos_m[::2]
                 local_rots = local_rots[::2]
         elif source_kind == "sfu" or is_sfu_skeleton(bvh.joint_names):
-            # SFU is 120 fps; retarget 25-joint T-pose rig -> 100STYLE 23-joint T-pose rig at 30 fps.
             root_pos_m, local_rots = retarget_sfu_to_100style(
                 bvh, ref_bvh, scale_to_m=args.scale_to_m, target_fps=30.0
             )
         elif source_kind == "cmu" or is_cmu_skeleton(bvh.joint_names):
-            # CMU is 120 fps with Frame-0 T-pose; retarget 31-joint rig -> 100STYLE 23-joint rig at 30 fps.
             root_pos_m, local_rots = retarget_cmu_to_100style(
+                bvh, ref_bvh, scale_to_m=args.scale_to_m, target_fps=30.0
+            )
+        elif source_kind == "accad" or is_accad_skeleton(bvh.joint_names):
+            root_pos_m, local_rots = retarget_accad_to_100style(
                 bvh, ref_bvh, scale_to_m=args.scale_to_m, target_fps=30.0
             )
         else:
@@ -461,7 +558,6 @@ def main():
                 print(f"[WARN] Skipping {path.name}: joint count {len(bvh.joint_names)} != {len(ref_bvh.joint_names)}")
                 continue
             start_frame, end_frame = cuts.get((style_name.lower(), movement), (0, len(bvh.root_pos)))
-            # Trim at 60 fps then downsample 2x -> 30 fps (or keep 1x if already 30 fps).
             step = 2 if bvh.frame_time < 0.025 else 1
             root_pos_m = (bvh.root_pos[start_frame:end_frame:step] * args.scale_to_m).astype(np.float32)
             local_rots = bvh.local_rots[start_frame:end_frame:step].astype(np.float32)
@@ -490,12 +586,18 @@ def main():
 
         clip_stride = (
             args.rare_stride
-            if (source_kind == "sfu" or movement in ("LAFAN_FLOOR", "CMU_FLOOR", "CMU_JUMP"))
+            if (
+                source_kind == "sfu"
+                or movement in ("LAFAN_FLOOR", "CMU_FLOOR", "CMU_JUMP", "ACCAD_FLOOR", "ACCAD_JUMP", "ACCAD_RUN")
+            )
             else args.stride
         )
-        mirror_this_clip = (not args.no_mirror_rare) and (
+        mirror_this_clip = args.mirror_rare and (
             source_kind == "sfu"
-            or movement in ("LAFAN_FLOOR", "LAFAN_ACTION", "CMU_FLOOR", "CMU_JUMP", "CMU_ACTION")
+            or movement in (
+                "LAFAN_FLOOR", "LAFAN_ACTION", "CMU_FLOOR", "CMU_JUMP", "CMU_ACTION",
+                "ACCAD_FLOOR", "ACCAD_JUMP", "ACCAD_ACTION", "ACCAD_RUN",
+            )
         )
         window_starts = list(range(0, len(root_pos_m) - args.window + 1, clip_stride))
         valid_windows: List[Tuple[int, float]] = []  # (win_start, floor_y_shift)
@@ -503,7 +605,6 @@ def main():
             win_end = win_start + args.window
             y_shift = 0.0
             if source_kind == "lafan" and args.lafan_mode == "locomotion":
-                # Legacy locomotion-only filter: flat-ground upright/crouch locomotion.
                 win_foot_y = world_pos_np[win_start:win_end, foot_indices, 1].min(axis=-1)
                 slice_mins = [float(s.min()) for s in np.array_split(win_foot_y, 4)]
                 if (max(slice_mins) - min(slice_mins)) > 0.12:
@@ -516,10 +617,13 @@ def main():
                     continue
                 if abs(win_floor_y - 0.015) > 0.02:
                     y_shift = win_floor_y - 0.015
-            elif source_kind in ("lafan", "sfu", "cmu"):
-                # Terrain-elevation filter only (rejects stairs/boxes/benches; keeps crawls, lying down & jumps).
+            elif source_kind in ("lafan", "sfu", "cmu", "accad"):
                 if _window_has_elevated_terrain(world_pos_np[win_start:win_end], foot_indices, fps=30.0):
                     terrain_skipped_windows += 1
+                    continue
+            if (not args.no_glitch_filter) and source_kind in ("cmu", "accad", "sfu"):
+                if _window_has_mocap_glitch(world_pos_np[win_start:win_end], local_rots[win_start:win_end]):
+                    glitch_skipped_windows += 1
                     continue
             valid_windows.append((win_start, y_shift))
 
@@ -597,6 +701,8 @@ def main():
 
     if terrain_skipped_windows > 0:
         print(f"[Terrain Filter] Skipped {terrain_skipped_windows} elevated-terrain (stairs/boxes/benches) windows.")
+    if glitch_skipped_windows > 0:
+        print(f"[Glitch Filter] Skipped {glitch_skipped_windows} mocap marker-pop / teleport windows.")
 
     motions = torch.from_numpy(np.stack(windows_list, axis=0))  # (M, N, D)
     frame_style_signals = torch.from_numpy(np.stack(frame_signals_list, axis=0))  # (M, N, S) float16
@@ -604,16 +710,17 @@ def main():
     movement_ids_tensor = torch.tensor(movement_ids, dtype=torch.long)
     is_val = torch.tensor(val_mask, dtype=torch.bool)
 
-    # Fit continuous speed-residualized style curves on ~1s locally-smoothed training frames,
-    # excluding theatrical 100STYLE gimmicks and non-locomotion floor/action clips from baseline stats
-    # (while keeping all of them in training).
     outlier_style_ids = {
         sid for name, sid in style_to_id.items() if name in THEATRICAL_OUTLIER_STYLES
     }
     non_loco_mov_ids = {
         mid
         for mov, mid in movement_to_id.items()
-        if mov in ("LAFAN_FLOOR", "LAFAN_ACTION", "SFU_FLOOR", "SFU_ACTION", "CMU_FLOOR", "CMU_JUMP", "CMU_ACTION")
+        if mov in (
+            "LAFAN_FLOOR", "LAFAN_ACTION", "SFU_FLOOR", "SFU_ACTION",
+            "CMU_FLOOR", "CMU_JUMP", "CMU_ACTION",
+            "ACCAD_FLOOR", "ACCAD_JUMP", "ACCAD_ACTION",
+        )
     }
     train_sig_all = frame_style_signals[~is_val]
     train_sids_all = style_ids_tensor[~is_val]
@@ -652,7 +759,6 @@ def main():
         sample_mask=fit_clean_mask,
     )
 
-    # Precompute clip-level normalized summaries in chunks (keeps peak RAM tiny on full 100STYLE+LAFAN1).
     raw_chunks, valid_chunks, spd_chunks = [], [], []
     with torch.no_grad():
         for i in range(0, len(frame_style_signals), 4096):
@@ -670,7 +776,6 @@ def main():
         window_style_vecs[~is_val], window_style_valid[~is_val], style_ids_tensor[~is_val], style_to_id
     )
 
-    # Compute per-style median moving speed directly from window_speeds (preferring FW walk clips if present).
     fw_id = movement_to_id.get("FW", -1)
     speeds_np = window_speeds.numpy()
     sids_np, mids_np = style_ids_tensor.numpy(), movement_ids_tensor.numpy()
@@ -681,18 +786,18 @@ def main():
         sel = fw_moving if np.any(fw_moving) else moving
         avg_speed = float(np.median(speeds_np[sel])) if np.any(sel) else 1.15
         style_stats[style_name] = {"avg_speed_mps": avg_speed}
-        print(f"[Style Stats] {style_name}: speed={avg_speed:.2f} m/s")
 
     train_motions = motions[~is_val]
-    mean = train_motions.mean(dim=(0, 1))
-    std = train_motions.std(dim=(0, 1))
-    # Floor rigid-joint stds so hand-posed edits and augmentation never explode in z-score space.
+    mean, std = compute_movement_balanced_mean_std(train_motions, train_mids_all)
     contact_start = 3 + 6 * len(parents)
     std[:3] = std[:3].clamp(min=0.05)
     std[3:contact_start] = std[3:contact_start].clamp(min=0.05)
-    # Map binary foot contacts [0, 1] cleanly to [-1, +1] instead of empirical z-scoring.
     mean[contact_start:] = 0.5
     std[contact_start:] = 0.5
+    print(
+        f"[Norm Stats (movement-balanced)] root mean={[round(x, 4) for x in mean[:3].tolist()]}, "
+        f"root std={[round(x, 4) for x in std[:3].tolist()]}"
+    )
 
     args.out_pt.parent.mkdir(parents=True, exist_ok=True)
     torch.save(

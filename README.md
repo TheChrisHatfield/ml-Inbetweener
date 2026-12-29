@@ -82,7 +82,7 @@ ml-Inbetweener/
 │
 ├── dataset/                      # Offline dataset creation & diagnostics
 │   ├── retarget_lafan.py         # LAFAN1 -> 100STYLE exact world-frame skeleton retargeter
-│   ├── preprocess_100style.py    # Trim, downsample (30 fps), retarget, canonicalize & compute style stats (CLI)
+│   ├── preprocess_locomotion_data.py # Trim, downsample (30 fps), retarget, canonicalize & compute style stats (CLI)
 │   └── audit_style_space.py      # Continuous style-space quantile, correlation & preset diagnostics (CLI)
 │
 ├── training/                     # Model training & objectives
@@ -130,11 +130,11 @@ All CLI entrypoints work either directly (`python <folder>/<file>.py`) or as mod
 
 ```powershell
 # 1. Preprocess dataset
-# Full 100STYLE + LAFAN1 (auto-detects 100STYLE/LAFAN1 if present):
-python -m dataset.preprocess_100style --data_dir 100STYLE --out_pt data/full_100style_lafan.pt --styles ALL --window 120 --stride 30
+# Full commercial-safe 100STYLE + CMU (clean) + ACCAD:
+python -m dataset.preprocess_locomotion_data --data_dir 100STYLE --out_pt data/full_100style_cmu_accad.pt --100styles ALL --lafan_mode none --sfu_mode none --cmu_mode clean --accad_mode all --window 120 --stride 30 --rare_stride 10
 
 # Or curated 32-style locomotion subset:
-python -m dataset.preprocess_100style --data_dir 100STYLE --out_pt data/locomotion_subset.pt --styles FAST_FORWARD --stride 15
+python -m dataset.preprocess_locomotion_data --data_dir 100STYLE --out_pt data/locomotion_subset.pt --100styles FAST_FORWARD --stride 15
 
 # Audit 12D style-space quantiles, correlations & presets:
 python -m dataset.audit_style_space --data_pt data/full_100style_lafan.pt
