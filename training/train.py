@@ -26,9 +26,11 @@ from training.synthetic_data import (
     augment_clips_with_smooth_pose_edits,
     build_body_group_masks,
     build_flow_matching_inputs,
+    build_mirror_tables,
     build_root_only_validation_masks,
     build_validation_masks,
     compute_aug_curriculum,
+    mirror_batch_x_gpu,
     sample_training_masks_and_weights,
 )
 
@@ -138,6 +140,8 @@ def load_training_dataset(
         ),
         "offsets_m": pkg["offsets_m"].to(device),
         "foot_indices": pkg["foot_indices"],
+        "lr_joint_swap": build_mirror_tables(pkg["joint_names"], pkg["foot_indices"], device)[0],
+        "lr_contact_swap": build_mirror_tables(pkg["joint_names"], pkg["foot_indices"], device)[1],
         "fps": float(pkg.get("fps", 30.0)),
         "max_frames": motions.shape[1],
         "feat_dim": motions.shape[-1],
@@ -177,6 +181,15 @@ def train_one_epoch(
     for batch_idx in tqdm(range(steps_per_epoch), desc=f"Epoch {epoch}/{args.epochs}", leave=False):
         batch_ids = perm[batch_idx * eff_batch_size : (batch_idx + 1) * eff_batch_size]
         clean_raw_orig = train_raw[batch_ids].to(device, non_blocking=True)
+        batch_signals = train_signals[batch_ids].to(device, non_blocking=True)
+        if args.mirror_prob > 0.0:
+            clean_raw_orig, batch_signals = mirror_batch_x_gpu(
+                clean_raw_orig,
+                batch_signals,
+                data["lr_joint_swap"],
+                data["lr_contact_swap"],
+                mirror_prob=args.mirror_prob,
+            )
         batch_size = clean_raw_orig.shape[0]
 
         weight_mask, frame_pad_mask, anchor_frames = sample_training_masks_and_weights(
@@ -201,7 +214,6 @@ def train_one_epoch(
         )
 
         optimizer.zero_grad(set_to_none=True)
-        batch_signals = train_signals[batch_ids].to(device, non_blocking=True)
         # Recompute upper-body signals on augmented clips so arm_energy / arm_spread / torso_lean stay decoupled from legs.
         if cur_aug_prob > 0.0:
             was_aug = (clean_raw - clean_raw_orig).abs().amax(dim=(1, 2)) > 1e-5
@@ -410,6 +422,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--no_balance_movements", action="store_true", help="Disable inverse-frequency movement balancing")
     parser.add_argument("--max_upsample", type=float, default=6.0, help="Max inverse-frequency upsample cap per movement bucket")
     parser.add_argument("--aug_prob", type=float, default=0.35, help="Target probability of scheduled keyframe-gated pose edits")
+    parser.add_argument("--mirror_prob", type=float, default=0.5, help="Probability of on-the-fly Left/Right X-mirroring per training clip")
     parser.add_argument("--soft_noise_scale", type=float, default=1.5, help="Normalized guide noise scale as soft weight w -> 0")
     parser.add_argument("--min_frames", type=int, default=30, help="Minimum active clip length for variable-length training")
     parser.add_argument("--val_every", type=int, default=10)

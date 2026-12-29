@@ -458,3 +458,72 @@ def build_root_only_validation_masks(
     weight_mask[:, 0, 0:3] = 1.0
     weight_mask[torch.arange(batch_size, device=device), clip_lengths - 1, 0:3] = 1.0
     return weight_mask, frame_pad_mask
+
+
+def build_mirror_tables(
+    joint_names: List[str],
+    foot_indices: List[int],
+    device: torch.device,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Builds GPU index permutations (lr_joint_swap, lr_contact_swap) for exact YZ-plane X-mirroring."""
+    name_to_idx = {name: idx for idx, name in enumerate(joint_names)}
+    j_swap = list(range(len(joint_names)))
+    for idx, name in enumerate(joint_names):
+        if name.startswith("Left"):
+            partner = "Right" + name[4:]
+        elif name.startswith("Right"):
+            partner = "Left" + name[5:]
+        else:
+            continue
+        if partner in name_to_idx:
+            j_swap[idx] = name_to_idx[partner]
+
+    foot_pos_by_j = {j: fi for fi, j in enumerate(foot_indices)}
+    c_swap = [foot_pos_by_j.get(j_swap[j], fi) for fi, j in enumerate(foot_indices)]
+    return (
+        torch.tensor(j_swap, dtype=torch.long, device=device),
+        torch.tensor(c_swap, dtype=torch.long, device=device),
+    )
+
+
+def mirror_batch_x_gpu(
+    raw_clips: torch.Tensor,          # (B, N, D_flat) canonicalized raw motion features
+    frame_signals: torch.Tensor,      # (B, N, 17) per-frame kinematic style signals
+    lr_joint_swap: torch.Tensor,      # (J,) long
+    lr_contact_swap: torch.Tensor,    # (C,) long
+    mirror_prob: float = 0.5,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Exact on-the-fly YZ-plane reflection (x -> -x, Left <-> Right) on GPU for raw clips & style signals."""
+    if mirror_prob <= 0.0:
+        return raw_clips, frame_signals
+    batch_size, max_frames, _ = raw_clips.shape
+    do_mirror = torch.rand(batch_size, device=raw_clips.device) < mirror_prob
+    if not do_mirror.any():
+        return raw_clips, frame_signals
+
+    m_idx = do_mirror.nonzero(as_tuple=True)[0]
+    num_joints = int(lr_joint_swap.shape[0])
+    rot6d_end = 3 + 6 * num_joints
+
+    out_clips = raw_clips.clone()
+    # 1. Root X -> -X (canonicalized frame-0 root XZ stays (0, 0) and +Z-facing).
+    out_clips[m_idx, :, 0] = -out_clips[m_idx, :, 0]
+    # 2. Local Rot6D: swap L/R joints and apply M @ R @ M (M=diag(-1,1,1)) to col-major [R00,R10,R20,R01,R11,R21].
+    r6d = out_clips[m_idx, :, 3:rot6d_end].reshape(len(m_idx), max_frames, num_joints, 6)
+    r6d = r6d[:, :, lr_joint_swap, :]
+    r6d[:, :, :, 1:4] = -r6d[:, :, :, 1:4]
+    out_clips[m_idx, :, 3:rot6d_end] = r6d.reshape(len(m_idx), max_frames, 6 * num_joints)
+    # 3. Foot contacts: swap Left <-> Right foot channels.
+    if out_clips.shape[-1] > rot6d_end:
+        out_clips[m_idx, :, rot6d_end:] = out_clips[m_idx, :, rot6d_end:][:, :, lr_contact_swap]
+
+    # 4. Per-frame style signals: negate signed L/R signals & swap L/R touchdown channels (11 <-> 12).
+    out_sigs = frame_signals.clone()
+    if out_sigs.shape[-1] >= 16:
+        for sig_i in (6, 7, 13, 14, 15):
+            out_sigs[m_idx, :, sig_i] = -out_sigs[m_idx, :, sig_i]
+        l_td = out_sigs[m_idx, :, 11].clone()
+        out_sigs[m_idx, :, 11] = out_sigs[m_idx, :, 12]
+        out_sigs[m_idx, :, 12] = l_td
+
+    return out_clips, out_sigs
