@@ -1,8 +1,11 @@
 import argparse
+import json
+import random
 import sys
 import time
 from pathlib import Path
 from typing import Dict, Optional, Tuple
+import numpy as np
 import torch
 from tqdm import tqdm
 
@@ -21,7 +24,7 @@ from core.motion_style import (
     resolve_skeleton_groups,
     sample_per_frame_style_mask,
 )
-from training.losses import compute_losses
+from training.losses import DEFAULT_LOSS_WEIGHTS, compute_losses
 from training.synthetic_data import (
     augment_clips_with_smooth_pose_edits,
     build_body_group_masks,
@@ -69,6 +72,7 @@ def load_training_dataset(
     device: torch.device,
     balance_movements: bool = True,
     max_upsample: float = 6.0,
+    stock_meta: Optional[Path] = None,
 ) -> dict:
     """Loads preprocessed continuous-style .pt, applies safe 0.05 std floor, splits train/val, and preloads if small."""
     pkg = torch.load(data_pt, weights_only=False)
@@ -78,6 +82,16 @@ def load_training_dataset(
     # Floor only ultra-rigid spine/collar stds (0.05) so legs & shoulders keep full variance.
     mean_cpu = pkg["mean"].clone()
     std_cpu = pkg["std"].clone()
+    if stock_meta is not None:
+        # Fine-tuning from released weights: keep the normaliser they were trained with (the new preprocessor fits
+        # movement-balanced stats, which would shift every input of a warm-started model).
+        meta = json.loads(Path(stock_meta).read_text(encoding="utf-8"))
+        s_mean = torch.tensor(meta["mean"], dtype=mean_cpu.dtype)
+        s_std = torch.tensor(meta["std"], dtype=std_cpu.dtype)
+        assert s_mean.shape == mean_cpu.shape and s_std.shape == std_cpu.shape, (s_mean.shape, mean_cpu.shape)
+        print(f"[StockStats] replaced package mean/std by {stock_meta} (max |dmean|={float((s_mean - mean_cpu).abs().max()):.3f}, "
+              f"max |dstd|={float((s_std - std_cpu).abs().max()):.3f})")
+        mean_cpu, std_cpu = s_mean.clone(), s_std.clone()
     std_cpu[:3] = std_cpu[:3].clamp(min=0.05)
     std_cpu[3 : 3 + 6 * num_joints] = std_cpu[3 : 3 + 6 * num_joints].clamp(min=0.05)
 
@@ -86,6 +100,13 @@ def load_training_dataset(
     train_frame_signals = pkg["frame_style_signals"][~is_val]
     val_frame_signals = pkg["frame_style_signals"][is_val]
     style_norm_stats_cpu = pkg["style_norm_stats"]
+    style_presets = pkg.get("style_presets", {})
+    if stock_meta is not None:
+        # The style normalisation (speed knots, baseline mean/std) is fitted by the preprocessor on the package's own
+        # windows, just like mean/std, and a released model was trained against ITS fit. Carry it over explicitly.
+        style_norm_stats_cpu = style_norm_stats_from_meta(meta)
+        style_presets = meta.get("style_presets", style_presets)
+        print(f"[StockStats] replaced style_norm_stats ({len(style_norm_stats_cpu['speed_knots'])} speed knots) and style presets by the released model's")
     style_norm_stats = norm_stats_to_device(style_norm_stats_cpu, device)
     style_axis_names = list(pkg.get("style_axis_names", STYLE_AXIS_NAMES))
 
@@ -124,7 +145,7 @@ def load_training_dataset(
         "style_axis_names": style_axis_names,
         "style_norm_stats": style_norm_stats,
         "style_norm_stats_cpu": style_norm_stats_cpu,
-        "style_presets": pkg.get("style_presets", {}),
+        "style_presets": style_presets,
         "mean_cpu": mean_cpu,
         "std_cpu": std_cpu,
         "mean": mean_cpu.to(device),
@@ -146,6 +167,21 @@ def load_training_dataset(
         "max_frames": motions.shape[1],
         "feat_dim": motions.shape[-1],
     }
+
+
+def style_norm_stats_from_meta(meta: dict) -> dict:
+    """Rebuild the tensor form of ``style_norm_stats`` from the JSON stored in a released ``model_meta.json``."""
+    sn = dict(meta["style_norm_stats"])
+    for key in ("speed_knots", "baseline_mean", "baseline_std"):
+        sn[key] = torch.tensor(sn[key], dtype=torch.float32)
+    sn["speed_residualized_mask"] = torch.tensor(sn["speed_residualized_mask"], dtype=torch.bool)
+    return sn
+
+
+def loss_weights_from_args(args: argparse.Namespace) -> dict:
+    w = dict(DEFAULT_LOSS_WEIGHTS)
+    w["floor"] = float(args.floor_weight)
+    return w
 
 
 def train_one_epoch(
@@ -256,6 +292,7 @@ def train_one_epoch(
         loss, _ = compute_losses(
             pred_clean_clip, clean_clip, weight_mask, denoise_progress, frame_pad_mask,
             data["mean"], data["std"], data["parents"], data["offsets_m"], data["foot_indices"], data["fps"],
+            loss_weights=loss_weights_from_args(args),
         )
         loss.backward()
         if torch.isfinite(torch.nn.utils.clip_grad_norm_(inbetweener.parameters(), 1.0)):
@@ -319,6 +356,7 @@ def evaluate_validation(
         uncond_loss, _ = compute_losses(
             pred_uncond, clean_clip, weight_mask, denoise_progress, frame_pad_mask,
             data["mean"], data["std"], data["parents"], data["offsets_m"], data["foot_indices"], data["fps"],
+            loss_weights=loss_weights_from_args(args),
         )
         val_totals["uncond"] += uncond_loss.item()
 
@@ -342,10 +380,12 @@ def evaluate_validation(
         ro_lc, _ = compute_losses(
             ro_pred_c, clean_clip, ro_wm, ro_t, ro_pad,
             data["mean"], data["std"], data["parents"], data["offsets_m"], data["foot_indices"], data["fps"],
+            loss_weights=loss_weights_from_args(args),
         )
         ro_lu, _ = compute_losses(
             ro_pred_u, clean_clip, ro_wm, ro_t, ro_pad,
             data["mean"], data["std"], data["parents"], data["offsets_m"], data["foot_indices"], data["fps"],
+            loss_weights=loss_weights_from_args(args),
         )
         val_totals["root_cond"] += ro_lc.item()
         val_totals["root_uncond"] += ro_lu.item()
@@ -353,6 +393,7 @@ def evaluate_validation(
         loss, parts = compute_losses(
             pred_clean_clip, clean_clip, weight_mask, denoise_progress, frame_pad_mask,
             data["mean"], data["std"], data["parents"], data["offsets_m"], data["foot_indices"], data["fps"],
+            loss_weights=loss_weights_from_args(args),
         )
         val_totals["total"] += loss.item()
         for key, val in parts.items():
@@ -426,6 +467,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--soft_noise_scale", type=float, default=1.5, help="Normalized guide noise scale as soft weight w -> 0")
     parser.add_argument("--min_frames", type=int, default=30, help="Minimum active clip length for variable-length training")
     parser.add_argument("--val_every", type=int, default=10)
+    parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto", help="auto = cuda when available (upstream behaviour); cpu keeps every GPU untouched")
+    parser.add_argument("--floor_weight", type=float, default=DEFAULT_LOSS_WEIGHTS["floor"], help="Weight of the floor-penetration loss (0 = off, for the ablation)")
+    parser.add_argument("--seed", type=int, default=None, help="Seed torch/numpy/random for a repeatable run (upstream leaves training unseeded)")
+    parser.add_argument("--stock_meta", type=Path, default=None, help="model_meta.json of the released model: use ITS mean/std and style statistics instead of the package's (needed for a warm start)")
+    parser.add_argument("--precision", choices=("bf16", "fp32"), default="bf16", help="bf16 = upstream behaviour (bfloat16 autocast on CUDA); fp32 = autocast off. bf16 diverged on a warm start from the released weights in our runs")
+    parser.add_argument("--init_ckpt", type=Path, default=None, help="Warm start: load model weights only (epoch 1, fresh optimizer and cosine schedule over --epochs)")
     parser.add_argument(
         "--resume",
         type=Path,
@@ -437,15 +484,24 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    use_amp = device.type == "cuda"
-    gpu_name = torch.cuda.get_device_name(0) if use_amp else "CPU"
+    if args.seed is not None:
+        random.seed(args.seed)
+        np.random.seed(args.seed)
+        torch.manual_seed(args.seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(args.seed)
+    device = torch.device("cpu" if args.device == "cpu" else ("cuda" if torch.cuda.is_available() else "cpu"))
+    if args.device == "cuda":
+        assert torch.cuda.is_available(), "--device cuda but CUDA is not available"
+    use_amp = device.type == "cuda" and args.precision == "bf16"
+    gpu_name = torch.cuda.get_device_name(0) if device.type == "cuda" else "CPU"
 
     data = load_training_dataset(
         args.data_pt,
         device,
         balance_movements=(not args.no_balance_movements),
         max_upsample=args.max_upsample,
+        stock_meta=args.stock_meta,
     )
     print(f"[Device] {gpu_name} | arch=flat_temporal_v3_fourier | amp={'bfloat16' if use_amp else 'off'}")
 
@@ -482,6 +538,12 @@ def main() -> None:
 
     start_epoch = 1
     best_val_loss = float("inf")
+    assert args.resume is None or args.init_ckpt is None, "use --resume (same run) or --init_ckpt (warm start), not both"
+    if args.init_ckpt is not None:
+        ick = torch.load(args.init_ckpt, map_location=device, weights_only=False)
+        assert int(ick.get("feat_dim", data["feat_dim"])) == data["feat_dim"], "init checkpoint width differs from the package"
+        inbetweener.load_state_dict(ick["model"])
+        print(f"[Init] loaded weights of {args.init_ckpt} (its epoch {ick.get('epoch')}, ignored); fresh optimizer, cosine over {args.epochs} epochs")
     if args.resume is not None:
         if args.resume.exists():
             ckpt = torch.load(args.resume, map_location=device, weights_only=False)
@@ -490,10 +552,16 @@ def main() -> None:
                 optimizer.load_state_dict(ckpt["optimizer"])
             if "scheduler" in ckpt:
                 scheduler.load_state_dict(ckpt["scheduler"])
+                if scheduler.T_max != args.epochs:
+                    # a stored cosine keeps its old T_max and would climb again past it
+                    print(f"[Resume] scheduler T_max {scheduler.T_max} -> {args.epochs} (--epochs changed)")
+                    scheduler.T_max = args.epochs
             else:
                 for _ in range(int(ckpt.get("epoch", 0))):
                     scheduler.step()
             start_epoch = int(ckpt.get("epoch", 0)) + 1
+            if start_epoch > args.epochs:
+                print(f"[Resume] checkpoint is already at epoch {start_epoch - 1} >= --epochs {args.epochs}: nothing to train (use --init_ckpt for a warm start)")
             best_val_loss = float(ckpt.get("best_val_loss", float("inf")))
             print(
                 f"[Resume] Loaded {args.resume} (epoch={start_epoch - 1}, best_val={best_val_loss:.4f}) "

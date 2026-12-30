@@ -399,6 +399,11 @@ def main():
         action="store_true",
         help="Disable mocap marker-pop / teleport glitch filtering on CMU/ACCAD/SFU windows",
     )
+    parser.add_argument(
+        "--keep_val_overlap",
+        action="store_true",
+        help="Upstream behaviour: keep training windows that overlap the validation windows of the same clip (stride < window leaks 75-92 percent of the validation frames into training)",
+    )
     parser.add_argument("--scale_to_m", type=float, default=0.01, help="0.01 for cm->m (100STYLE default)")
     args = parser.parse_args()
 
@@ -433,7 +438,7 @@ def main():
     available_styles = set()
     ref_100style_bvh_path: Optional[Path] = None
     for bvh_path in bvh_files:
-        if any(part.lower() in ("lafan1", "sfu", "cmu", "accad") for part in bvh_path.parts):
+        if any(part.lower() in ("lafan1", "sfu", "cmu", "accad") for part in bvh_path.relative_to(args.data_dir).parts[:-1]):
             continue
         stem_parts = bvh_path.stem.rsplit("_", 1)
         if len(stem_parts) != 2:
@@ -530,6 +535,7 @@ def main():
     movement_ids: List[int] = []
     val_mask: List[bool] = []  # Hold out last 10% of each clip (non-overlapping) for validation
     terrain_skipped_windows = 0
+    purged = [0]
     glitch_skipped_windows = 0
 
     for path, style_name, movement, source_kind in tqdm(selected_files, desc="Preprocessing BVHs"):
@@ -630,6 +636,8 @@ def main():
         if not valid_windows:
             continue
         val_split_idx = max(1, int(len(valid_windows) * 0.9))
+        # first frame of the validation part of this clip; training windows must end before it
+        val_first_start = valid_windows[val_split_idx][0] if val_split_idx < len(valid_windows) else None
 
         def _append_windows(
             c_root: np.ndarray,
@@ -642,6 +650,9 @@ def main():
             for win_idx, (win_start, y_shift) in enumerate(valid_windows):
                 is_val_win = win_idx >= val_split_idx
                 if train_only and is_val_win:
+                    continue
+                if (not is_val_win) and (not args.keep_val_overlap) and val_first_start is not None and win_start + args.window > val_first_start:
+                    purged[0] += 1
                     continue
                 win_end = win_start + args.window
                 win_root = c_root[win_start:win_end].copy()
@@ -699,6 +710,8 @@ def main():
             )
             _append_windows(m_root, m_rots, m_wp_np, m_contacts, m_signals, train_only=True)
 
+    if purged[0] > 0:
+        print(f"[Val Purge] Dropped {purged[0]} training windows that overlapped a validation window of the same clip.")
     if terrain_skipped_windows > 0:
         print(f"[Terrain Filter] Skipped {terrain_skipped_windows} elevated-terrain (stairs/boxes/benches) windows.")
     if glitch_skipped_windows > 0:
