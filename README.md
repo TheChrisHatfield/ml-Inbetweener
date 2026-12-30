@@ -197,6 +197,10 @@ Outputs ready to upload to **GitHub Releases**:
 - `dist/releases/ml-inbetweener-blender-win64-v<version>.zip` (~82 MB)
 - `dist/releases/ml-inbetweener-maya-win64-v<version>.zip` (~82 MB)
 
+## Fine-tuning from the released weights (experimental notes)
+
+`training/train.py` can now warm-start from the released model and keep its normaliser (`--init_ckpt`, `--stock_meta`, `--precision fp32`), and the preprocessor no longer lets validation windows leak into training. In one experiment on a rented GPU, held-out error fell by about 19 percent on average while clips from the old training data drifted 3 to 8 percent worse, and one strict "no regression" check was missed by 0.006. bfloat16 autocast diverged on the warm start; fp32 did not. This is a single run scored with our own harness, and no tuned weights are published. Read [`docs/BODY_FINETUNE_NOTES.md`](docs/BODY_FINETUNE_NOTES.md) for what changed, the numbers, and what is not shown. Tests for these changes: `python -m pytest tests -q` (CPU only).
+
 ## License
 
 - **Source Code (`LICENSE`)**: GNU General Public License v3.0 (`GPL-3.0`).
